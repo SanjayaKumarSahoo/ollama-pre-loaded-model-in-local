@@ -1,0 +1,125 @@
+# Mac-optimized compose file.
+#
+# Why a separate file?
+#   Docker Desktop on macOS runs containers inside a Linux VM and CANNOT
+#   access Apple's Metal / MPS GPU. Running Ollama in Docker on a Mac is
+#   therefore CPU-only and slow.
+#
+#   This file runs Ollama NATIVELY on macOS (so it uses Metal/MPS),
+#   and only runs Open-WebUI (+ a one-shot model puller) in Docker,
+#   pointing them at the host's Ollama via host.docker.internal.
+#
+# Prereqs on the Mac host:
+#   1. Install Ollama natively:
+#        brew install ollama
+#      (or download from https://ollama.com/download)
+#   2. Start it (listens on 127.0.0.1:11434 by default):
+#        brew services start ollama
+#      OR run in a terminal:
+#        OLLAMA_HOST=0.0.0.0:11434 ollama serve
+#      (0.0.0.0 is needed so the Docker VM can reach it via
+#       host.docker.internal)
+#   3. Verify:
+#        curl http://localhost:11434/api/tags
+#
+# Then:
+#   docker compose -f docker-compose.mac.yml up -d
+#   open http://localhost:3000
+
+services:
+  ollama-model-puller:
+    image: curlimages/curl:latest
+    container_name: ollama-model-puller
+    # Make host.docker.internal resolvable on Linux too (no-op on Mac/Win).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      # Comma-separated list of models to pull on startup.
+      # Examples: llama3.2, llama3.2:1b, mistral, qwen2.5, nomic-embed-text
+      # deepseek-r1:8b is a "thinking" model — Open-WebUI shows the
+      # <think>...</think> trace as a collapsible panel.
+      OLLAMA_HOST: http://host.docker.internal:11434
+      MODELS: "llama3.2,nomic-embed-text,deepseek-r1:8b"
+      # Model to pre-load into memory after pulling, so the first chat
+      # request is instant. Leave empty to skip warmup.
+      # NOTE: For the model to stay resident, start the host Ollama with
+      #   OLLAMA_KEEP_ALIVE=-1 OLLAMA_HOST=0.0.0.0:11434 ollama serve
+      PRELOAD_MODEL: "deepseek-r1:8b"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        echo "Waiting for host Ollama at $${OLLAMA_HOST}..."
+        until curl -sf "$${OLLAMA_HOST}/api/tags" >/dev/null; do
+          sleep 2
+        done
+        echo "Ollama is ready. Pulling models: $${MODELS}"
+        for model in $$(echo "$${MODELS}" | tr ',' ' '); do
+          model_trimmed=$$(echo "$$model" | xargs)
+          if [ -n "$$model_trimmed" ]; then
+            echo ">>> Pulling $$model_trimmed"
+            curl -fsS -X POST "$${OLLAMA_HOST}/api/pull" \
+              -H 'Content-Type: application/json' \
+              -d "{\"name\":\"$$model_trimmed\",\"stream\":false}"
+            echo ""
+          fi
+        done
+        if [ -n "$${PRELOAD_MODEL}" ]; then
+          echo ">>> Warming up $${PRELOAD_MODEL} (loading into memory)..."
+          # Empty prompt + keep_alive=-1 loads the model and pins it in RAM.
+          curl -fsS -X POST "$${OLLAMA_HOST}/api/generate" \
+            -H 'Content-Type: application/json' \
+            -d "{\"model\":\"$${PRELOAD_MODEL}\",\"prompt\":\"\",\"keep_alive\":-1,\"stream\":false}" \
+            >/dev/null || true
+          echo ">>> Warmup done."
+        fi
+        echo "All models pulled successfully."
+    restart: "no"
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    restart: unless-stopped
+    depends_on:
+      ollama-model-puller:
+        condition: service_completed_successfully
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "3000:8080"
+    environment:
+      # Point Open-WebUI at the native Ollama running on the Mac host.
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      WEBUI_SECRET_KEY: change-me-to-a-random-secret
+      # Persist Hugging Face / sentence-transformers caches on the volume.
+      HF_HOME: /app/backend/data/cache/huggingface
+      SENTENCE_TRANSFORMERS_HOME: /app/backend/data/cache/sentence-transformers
+      # Use host Ollama (with MPS) for embeddings — no HF download needed.
+      RAG_EMBEDDING_ENGINE: "ollama"
+      RAG_EMBEDDING_MODEL: "nomic-embed-text"
+      ENABLE_RAG_HYBRID_SEARCH: "false"
+      AUDIO_STT_ENGINE: ""
+      ENABLE_IMAGE_GENERATION: "false"
+      # Quieter / faster boot.
+      ENABLE_OPENAI_API: "false"
+      ANONYMIZED_TELEMETRY: "false"
+      DO_NOT_TRACK: "true"
+      SCARF_NO_ANALYTICS: "true"
+      # MCP (Model Context Protocol) — native client (streamable-HTTP transport).
+      MCP_INITIALIZE_TIMEOUT: "30"
+      AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER: "60"
+      # TOOL_SERVER_CONNECTIONS: '[]'   # see docker-compose.yml for format
+    volumes:
+      - openwebui_data:/app/backend/data
+    healthcheck:
+      # Override the image's built-in healthcheck so first-boot embedding
+      # model downloads don't trip it to "unhealthy".
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health | jq -ne 'input.status == true' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 600s
+
+volumes:
+  openwebui_data:
+

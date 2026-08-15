@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: open-webui-config
+  namespace: ollama
+  labels:
+    app.kubernetes.io/name: open-webui
+    app.kubernetes.io/part-of: ollama-stack
+data:
+  # In-cluster Ollama Service (namespace-local DNS name).
+  OLLAMA_BASE_URL: "http://ollama:11434"
+
+  # Persist Hugging Face / sentence-transformers caches on the PVC so any
+  # models that do get downloaded survive a pod restart.
+  HF_HOME: "/app/backend/data/cache/huggingface"
+  SENTENCE_TRANSFORMERS_HOME: "/app/backend/data/cache/sentence-transformers"
+
+  # ---- skip slow first-boot Hugging Face downloads ----
+  # Use Ollama (already running, model already pulled) for RAG embeddings.
+  # NOTE: keep "nomic-embed-text" in the ollama MODELS list for this to work.
+  RAG_EMBEDDING_ENGINE: "ollama"
+  RAG_EMBEDDING_MODEL: "nomic-embed-text"
+  # Don't auto-download a reranker model.
+  ENABLE_RAG_HYBRID_SEARCH: "false"
+  # Don't preload Whisper STT or image generation models at boot.
+  AUDIO_STT_ENGINE: ""
+  ENABLE_IMAGE_GENERATION: "false"
+
+  # ---- quieter / faster boot ----
+  ENABLE_OPENAI_API: "false"
+  ANONYMIZED_TELEMETRY: "false"
+  DO_NOT_TRACK: "true"
+  SCARF_NO_ANALYTICS: "true"
+
+  # ---- MCP (Model Context Protocol) ----
+  # The default 10s connect timeout is tight for cold-start MCP servers.
+  MCP_INITIALIZE_TIMEOUT: "30"
+  AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER: "60"
+  # Optional: pre-seed MCP / OpenAPI tool servers as a JSON array, e.g.
+  #   [{"type":"mcp","url":"https://example.com/mcp","key":"optional-bearer"}]
+  # TOOL_SERVER_CONNECTIONS: "[]"

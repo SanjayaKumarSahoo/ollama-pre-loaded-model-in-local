@@ -1,0 +1,92 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: open-webui
+  namespace: ollama
+  labels:
+    app.kubernetes.io/name: open-webui
+    app.kubernetes.io/part-of: ollama-stack
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: open-webui
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: open-webui
+        app.kubernetes.io/part-of: ollama-stack
+    spec:
+      initContainers:
+        # Kubernetes has no `depends_on`, so block until the Ollama Service has
+        # a ready endpoint. Ollama only becomes ready once its models are
+        # pulled and warmed, which mirrors compose's `service_healthy` gate.
+        - name: wait-for-ollama
+          image: curlimages/curl:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "Waiting for Ollama at ${OLLAMA_BASE_URL}..."
+              until curl -sf "${OLLAMA_BASE_URL}/api/tags" >/dev/null; do
+                sleep 5
+              done
+              echo "Ollama is ready."
+          envFrom:
+            - configMapRef:
+                name: open-webui-config
+      containers:
+        - name: open-webui
+          image: ghcr.io/open-webui/open-webui:main
+          # Pre-load with:
+          #   docker pull ghcr.io/open-webui/open-webui:main
+          #   minikube image load ghcr.io/open-webui/open-webui:main
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: open-webui-config
+            - secretRef:
+                name: open-webui-secret
+          volumeMounts:
+            - name: data
+              mountPath: /app/backend/data
+          resources:
+            requests:
+              cpu: "200m"
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          # First boot can still download an embedding model, so allow a long
+          # startup window (120 x 10s = 20 minutes) before restarting.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: open-webui-data

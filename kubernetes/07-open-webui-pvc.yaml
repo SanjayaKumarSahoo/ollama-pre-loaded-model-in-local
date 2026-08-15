@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: open-webui-data
+  namespace: ollama
+  labels:
+    app.kubernetes.io/name: open-webui
+    app.kubernetes.io/part-of: ollama-stack
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      # Chats, users, uploaded files and the embedding-model cache.
+      storage: 5Gi
+  # storageClassName: standard

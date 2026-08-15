@@ -1,0 +1,136 @@
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      # Keep models resident in memory indefinitely once loaded.
+      # Default is "5m" (unloads 5 minutes after last use).
+      # Use "-1" to never unload, "0" to unload immediately, or e.g. "30m".
+      OLLAMA_KEEP_ALIVE: "-1"
+      # Comma-separated list of models to ensure are present on startup.
+      # Examples: llama3.2, llama3.2:1b, mistral, qwen2.5, nomic-embed-text
+      # `deepseek-r1:8b` is a "thinking" / reasoning model — it streams its
+      # chain-of-thought inside <think>...</think> tags, which Open-WebUI
+      # renders as a collapsible "Thinking" panel automatically.
+      # Sizes on disk (rough): llama3.2 ~2 GB, nomic-embed-text ~270 MB,
+      # deepseek-r1:8b ~5 GB. Use deepseek-r1:1.5b if you want a tiny one.
+      MODELS: "qwen2.5:0.5b,llama3.2,nomic-embed-text,deepseek-r1:8b"
+      # Model to pre-load into memory after pulling, so the first chat
+      # request is instant. Leave empty to skip warmup.
+      PRELOAD_MODEL: "qwen2.5:0.5b"
+    # Override the image's default entrypoint so we can run a small init
+    # script alongside `ollama serve` in a single container.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+
+        # 1) Start the Ollama server in the background.
+        ollama serve &
+        SERVER_PID=$$!
+
+        # Forward shutdown signals so `docker stop` exits cleanly.
+        trap "kill -TERM $$SERVER_PID 2>/dev/null; wait $$SERVER_PID" TERM INT
+
+        # 2) Wait for the API to come up.
+        echo "Waiting for Ollama API..."
+        until ollama list >/dev/null 2>&1; do
+          sleep 2
+        done
+        echo "Ollama API is ready."
+
+        # 3) Pull each requested model (cached on the volume after first run).
+        echo "Ensuring models are present: $${MODELS}"
+        for model in $$(echo "$${MODELS}" | tr ',' ' '); do
+          model_trimmed=$$(echo "$$model" | xargs)
+          if [ -n "$$model_trimmed" ]; then
+            echo ">>> Pulling $$model_trimmed"
+            ollama pull "$$model_trimmed"
+          fi
+        done
+
+        # 4) Warm up the preload model so the first chat is instant.
+        if [ -n "$${PRELOAD_MODEL}" ]; then
+          echo ">>> Warming up $${PRELOAD_MODEL} (loading into memory)..."
+          ollama run "$${PRELOAD_MODEL}" "hi" >/dev/null 2>&1 || true
+          echo ">>> Warmup done."
+        fi
+
+        # 5) Signal "ready" to the healthcheck, then hand control to serve.
+        touch /tmp/models-ready
+        echo "Models ready. Serving requests."
+        wait $$SERVER_PID
+    healthcheck:
+      # Goes green only after models are pulled AND warmed.
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 && [ -f /tmp/models-ready ]"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 600s   # 10 min grace for first-time model downloads
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy   # waits for models to be ready, not just API
+    ports:
+      - "3000:8080"
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      WEBUI_SECRET_KEY: change-me-to-a-random-secret
+      # Persist Hugging Face / sentence-transformers caches on the named volume
+      # so any models that *do* get downloaded survive a recreate.
+      HF_HOME: /app/backend/data/cache/huggingface
+      SENTENCE_TRANSFORMERS_HOME: /app/backend/data/cache/sentence-transformers
+      # ---- skip slow first-boot HF downloads ----
+      # Use Ollama (already running, model already pulled) for RAG embeddings
+      # instead of downloading sentence-transformers from Hugging Face.
+      RAG_EMBEDDING_ENGINE: "ollama"
+      RAG_EMBEDDING_MODEL: "nomic-embed-text"
+      # Don't auto-download a reranker model.
+      ENABLE_RAG_HYBRID_SEARCH: "false"
+      # Don't preload Whisper STT or image generation models at boot.
+      AUDIO_STT_ENGINE: ""
+      ENABLE_IMAGE_GENERATION: "false"
+      # ---- quieter / faster boot ----
+      ENABLE_OPENAI_API: "false"        # don't probe api.openai.com if no key
+      ANONYMIZED_TELEMETRY: "false"
+      DO_NOT_TRACK: "true"
+      SCARF_NO_ANALYTICS: "true"
+      # ---- MCP (Model Context Protocol) ----
+      # Open-WebUI v0.6.31+ has a native MCP client (streamable-HTTP transport).
+      # Bump the connect/initialize timeout — the default 10s is tight for
+      # cold-start MCP servers that load big indexes on first request.
+      MCP_INITIALIZE_TIMEOUT: "30"
+      # Allow a longer overall tool-server request timeout (seconds).
+      AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER: "60"
+      # Optional: pre-seed MCP / OpenAPI tool servers here as a JSON array
+      # instead of clicking through the UI. Each entry looks like:
+      #   {"type":"mcp","url":"https://example.com/mcp","key":"...optional bearer..."}
+      #   {"type":"openapi","url":"https://example.com","key":"..."}
+      # TOOL_SERVER_CONNECTIONS: '[]'
+    volumes:
+      - openwebui_data:/app/backend/data
+    healthcheck:
+      # The image's built-in healthcheck has NO start_period, so Docker marks
+      # the container "unhealthy" within ~90s on the first boot while the
+      # embedding model is still being downloaded from Hugging Face.
+      # Override with a generous start_period so first boot has time to settle.
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health | jq -ne 'input.status == true' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 600s   # 10 min grace for first-boot model downloads
+
+volumes:
+  ollama_data:
+  openwebui_data:
+

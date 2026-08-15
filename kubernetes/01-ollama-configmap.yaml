@@ -1,0 +1,73 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ollama-config
+  namespace: ollama
+  labels:
+    app.kubernetes.io/name: ollama
+    app.kubernetes.io/part-of: ollama-stack
+data:
+  # Keep models resident in memory indefinitely once loaded.
+  # "-1" never unloads, "0" unloads immediately, "30m" waits 30 minutes.
+  OLLAMA_KEEP_ALIVE: "-1"
+  # Listen on all interfaces so the Service can reach the container.
+  OLLAMA_HOST: "0.0.0.0:11434"
+  # Comma-separated list of models pulled on startup.
+  # Sizes on disk (rough): qwen2.5:0.5b ~400 MB, qwen2.5:1.5b ~1 GB,
+  # nomic-embed-text ~270 MB, llama3.2 ~2 GB, deepseek-r1:8b ~5 GB.
+  # Keep this list small on a laptop-sized cluster.
+  # Use qwen2.5 rather than qwen: only qwen2.5 advertises the "tools"
+  # capability that agent frameworks need for function calling.
+  MODELS: "qwen2.5:1.5b,qwen2.5:0.5b,nomic-embed-text"
+  # Model pre-loaded into memory after pulling, so the first chat is instant.
+  # Leave empty to skip warmup.
+  PRELOAD_MODEL: "qwen2.5:1.5b"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ollama-startup
+  namespace: ollama
+  labels:
+    app.kubernetes.io/name: ollama
+    app.kubernetes.io/part-of: ollama-stack
+data:
+  start.sh: |
+    #!/bin/sh
+    set -e
+
+    # 1) Start the Ollama server in the background.
+    ollama serve &
+    SERVER_PID=$!
+
+    # Forward shutdown signals so pod termination exits cleanly.
+    trap 'kill -TERM $SERVER_PID 2>/dev/null; wait $SERVER_PID' TERM INT
+
+    # 2) Wait for the API to come up.
+    echo "Waiting for Ollama API..."
+    until ollama list >/dev/null 2>&1; do
+      sleep 2
+    done
+    echo "Ollama API is ready."
+
+    # 3) Pull each requested model (cached on the PVC after the first run).
+    echo "Ensuring models are present: ${MODELS}"
+    for model in $(echo "${MODELS}" | tr ',' ' '); do
+      model_trimmed=$(echo "$model" | tr -d '[:space:]')
+      if [ -n "$model_trimmed" ]; then
+        echo ">>> Pulling $model_trimmed"
+        ollama pull "$model_trimmed"
+      fi
+    done
+
+    # 4) Warm up the preload model so the first chat is instant.
+    if [ -n "${PRELOAD_MODEL}" ]; then
+      echo ">>> Warming up ${PRELOAD_MODEL} (loading into memory)..."
+      ollama run "${PRELOAD_MODEL}" "hi" >/dev/null 2>&1 || true
+      echo ">>> Warmup done."
+    fi
+
+    # 5) Signal "ready" to the probes, then keep serving.
+    touch /tmp/models-ready
+    echo "Models ready. Serving requests."
+    wait $SERVER_PID

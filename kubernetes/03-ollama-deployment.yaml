@@ -1,0 +1,93 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama
+  namespace: ollama
+  labels:
+    app.kubernetes.io/name: ollama
+    app.kubernetes.io/part-of: ollama-stack
+spec:
+  replicas: 1
+  # The PVC is ReadWriteOnce, so the old pod must die before the new one starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ollama
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ollama
+        app.kubernetes.io/part-of: ollama-stack
+    spec:
+      # Give the server time to unload models and finish in-flight requests.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        # The ollama image writes models to /root/.ollama as root.
+        fsGroup: 0
+      containers:
+        - name: ollama
+          image: ollama/ollama:latest
+          # minikube on this machine cannot always pull from external
+          # registries, so prefer a locally loaded image:
+          #   docker pull ollama/ollama:latest
+          #   minikube image load ollama/ollama:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/scripts/start.sh"]
+          ports:
+            - name: http
+              containerPort: 11434
+          envFrom:
+            - configMapRef:
+                name: ollama-config
+          volumeMounts:
+            - name: data
+              mountPath: /root/.ollama
+            - name: startup
+              mountPath: /scripts
+              readOnly: true
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: 2Gi
+            limits:
+              # Raise this for larger models — an 8B model needs ~6-8 Gi.
+              cpu: "4"
+              memory: 8Gi
+          # Startup can take a long time on the very first boot while models
+          # download. 120 x 10s = 20 minutes of grace before restarts kick in.
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - ollama list >/dev/null 2>&1 && [ -f /tmp/models-ready ]
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 120
+          # Endpoints (and therefore Open-WebUI) only see this pod once the
+          # models are pulled AND warmed.
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - ollama list >/dev/null 2>&1 && [ -f /tmp/models-ready ]
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: ollama-data
+        - name: startup
+          configMap:
+            name: ollama-startup
+            defaultMode: 0755

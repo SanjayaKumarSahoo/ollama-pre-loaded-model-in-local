@@ -1,0 +1,150 @@
+# vLLM + Open-WebUI on macOS
+# ============================================================================
+# ⚠️  READ THIS FIRST — the truth about "MPS GPU" + vLLM on a Mac
+# ----------------------------------------------------------------------------
+# Why CPU here, and what vLLM's "Apple silicon" docs actually mean:
+#
+#   1) Docker Desktop on macOS runs containers inside a Linux VM that CANNOT
+#      access the Mac GPU. Anything in Docker on a Mac is CPU-only — including
+#      vLLM. (Same reason this repo ships a separate docker-compose.mac.yml for
+#      Ollama.) THIS is the real blocker for GPU-in-Docker on a Mac.
+#
+#   2) Yes, vLLM documents Apple silicon — but that page is a tab UNDER the
+#      *CPU* install guide. On macOS vLLM auto-sets VLLM_TARGET_DEVICE=cpu,
+#      "the only supported device," and must be built from source (no prebuilt
+#      wheels/images). So "supports Apple silicon" = the Apple-silicon *CPU*.
+#
+#      Apple-GPU (Metal) acceleration for vLLM DOES exist via a separate
+#      community plugin, vllm-metal (github.com/vllm-project/vllm-metal), which
+#      uses MLX as the compute backend. But it needs NATIVE arm64 macOS
+#      (Python 3.12 + Xcode CLT) and the Apple GPU, so it CANNOT run in Docker.
+#
+#   => Inside Docker on a Mac, CPU is the only option — that's what this file
+#      does. It's a real, working vLLM OpenAI server + Open-WebUI; just keep
+#      the model SMALL (0.5–3B) because CPU token rates are slow.
+#
+# ----------------------------------------------------------------------------
+# ✅  Want REAL Apple-GPU (Metal) acceleration, still with vLLM's OpenAI server?
+#     Run the vllm-metal plugin NATIVELY on the host (NOT in Docker), then point
+#     Open-WebUI at it via host.docker.internal — the docker-compose.mac.yml
+#     pattern:
+#
+#         curl -fsSL https://raw.githubusercontent.com/vllm-project/vllm-metal/main/install.sh | bash
+#         source ~/.venv-vllm-metal/bin/activate
+#         vllm serve Qwen/Qwen2.5-1.5B-Instruct --host 0.0.0.0 --port 8000
+#
+#     (Simpler MPS-native alternatives: MLX `mlx_lm.server`, or native Ollama.)
+#     Then delete the `vllm` service below and set on open-webui:
+#         OPENAI_API_BASE_URL: http://host.docker.internal:8000/v1
+# ============================================================================
+#
+# Usage (CPU vLLM in Docker, works out of the box):
+#   docker compose -f docker-compose.vllm.mac.yml up -d --build
+#   docker compose -f docker-compose.vllm.mac.yml logs -f vllm   # first build + model download is slow
+#   open http://localhost:3000
+
+services:
+  vllm:
+    # No reliable prebuilt arm64 CPU image exists, so we build vLLM's CPU
+    # target from source. First build takes a while (~20–40 min) but is cached.
+    # On Apple Silicon keep platform arm64; on an Intel Mac use linux/amd64.
+    build:
+      context: "https://github.com/vllm-project/vllm.git"
+      dockerfile: docker/Dockerfile.cpu   # older vLLM tags use ./Dockerfile.cpu
+    platform: linux/arm64
+    container_name: vllm
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # KV-cache space for the CPU backend, in GiB. Raise for longer context.
+      VLLM_CPU_KVCACHE_SPACE: "4"
+      # Cache downloaded Hugging Face weights on the named volume.
+      HF_HOME: /root/.cache/huggingface
+      # Authenticate HF downloads (stops the "unauthenticated requests / rate
+      # limit" warning; REQUIRED for gated models like meta-llama/*). Reads from
+      # your shell env or a .env file beside this compose file — don't hardcode.
+      # Get a token at https://huggingface.co/settings/tokens
+      HF_TOKEN: ${HF_TOKEN:-}
+    command:
+      # Small model on purpose — this is CPU inference. Good options:
+      #   Qwen/Qwen2.5-1.5B-Instruct            (general, fast)
+      #   Qwen/Qwen2.5-0.5B-Instruct            (tiny, fastest)
+      #   deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B  (a "thinking" model;
+      #       streams <think>…</think> which Open-WebUI shows as a panel)
+      - "--model"
+      - "Qwen/Qwen2.5-1.5B-Instruct"
+      - "--served-model-name"
+      - "qwen2.5-1.5b"
+      - "--dtype"
+      - "bfloat16"
+      - "--max-model-len"
+      - "8192"
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    healthcheck:
+      # vLLM's image has no curl; use Python to probe /health. Generous
+      # start_period so the first-boot weight download doesn't trip it.
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0) if urllib.request.urlopen('http://localhost:8000/health').status==200 else sys.exit(1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 600s
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    restart: unless-stopped
+    depends_on:
+      vllm:
+        condition: service_healthy   # wait until vLLM is actually serving
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "3000:8080"
+    environment:
+      # ---- point Open-WebUI at vLLM's OpenAI-compatible API ----
+      ENABLE_OPENAI_API: "true"
+      OPENAI_API_BASE_URL: http://vllm:8000/v1
+      # vLLM doesn't require a key by default, but the field must be non-empty.
+      OPENAI_API_KEY: "EMPTY"
+      # We're not using Ollama in this file.
+      ENABLE_OLLAMA_API: "false"
+      WEBUI_SECRET_KEY: change-me-to-a-random-secret
+      # Hugging Face's newer "Xet" transfer backend can stall on some networks.
+      # On first boot that stalls the RAG embedding-model download, which blocks
+      # the web server from starting (so http://localhost:3000 never opens).
+      # Force classic, reliable HTTPS downloads instead.
+      HF_HUB_DISABLE_XET: "1"
+      # Persist HF / sentence-transformers caches on the volume.
+      HF_HOME: /app/backend/data/cache/huggingface
+      SENTENCE_TRANSFORMERS_HOME: /app/backend/data/cache/sentence-transformers
+      # RAG embeddings: default local sentence-transformers (downloads ~80 MB
+      # once on first boot — that's what the long start_period below covers).
+      ENABLE_RAG_HYBRID_SEARCH: "false"
+      AUDIO_STT_ENGINE: ""
+      ENABLE_IMAGE_GENERATION: "false"
+      # ---- quieter / faster boot ----
+      ANONYMIZED_TELEMETRY: "false"
+      DO_NOT_TRACK: "true"
+      SCARF_NO_ANALYTICS: "true"
+      # ---- MCP (Model Context Protocol) ----
+      # Open-WebUI v0.6.31+ has a native MCP client (streamable-HTTP transport).
+      MCP_INITIALIZE_TIMEOUT: "30"
+      AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER: "60"
+      # TOOL_SERVER_CONNECTIONS: '[]'   # see docker-compose.yml for the format
+    volumes:
+      - openwebui_data:/app/backend/data
+    healthcheck:
+      # Override the image's built-in healthcheck so first-boot embedding
+      # model downloads don't trip it to "unhealthy".
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health | jq -ne 'input.status == true' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 600s
+
+volumes:
+  hf_cache:
+  openwebui_data:
+

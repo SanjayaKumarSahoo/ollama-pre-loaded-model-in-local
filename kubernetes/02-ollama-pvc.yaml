@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ollama-data
+  namespace: ollama
+  labels:
+    app.kubernetes.io/name: ollama
+    app.kubernetes.io/part-of: ollama-stack
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      # Model weights live here. Sized for a few small/medium models;
+      # deepseek-r1:8b alone is ~5 GB.
+      storage: 20Gi
+  # minikube ships a default StorageClass ("standard"), so this is left unset
+  # on purpose. Set it explicitly on clusters without a default class.
+  # storageClassName: standard

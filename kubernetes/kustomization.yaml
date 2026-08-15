@@ -1,0 +1,24 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: ollama
+
+resources:
+  - 00-namespace.yaml
+  - 01-ollama-configmap.yaml
+  - 02-ollama-pvc.yaml
+  - 03-ollama-deployment.yaml
+  - 04-ollama-service.yaml
+  # 05-open-webui-secret.yaml is deliberately NOT included: it holds a
+  # placeholder key, and applying it would overwrite the real Secret you
+  # created out-of-band. Create the Secret before the first apply — see README.
+  - 06-open-webui-configmap.yaml
+  - 07-open-webui-pvc.yaml
+  - 08-open-webui-deployment.yaml
+  - 09-open-webui-service.yaml
+  # 10-open-webui-ingress.yaml is optional — enable it after installing an
+  # ingress controller (on minikube: `minikube addons enable ingress`).
+
+# Every resource already carries app.kubernetes.io/part-of: ollama-stack, so no
+# common label transformer is needed here (it would also rewrite the immutable
+# Deployment selectors).

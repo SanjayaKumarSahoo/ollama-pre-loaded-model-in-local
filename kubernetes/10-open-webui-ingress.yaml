@@ -1,0 +1,34 @@
+# Optional — NOT part of kustomization.yaml.
+#
+# On minikube:
+#   minikube addons enable ingress
+#   kubectl apply -f 10-open-webui-ingress.yaml
+#   echo "$(minikube ip) ollama.local" | sudo tee -a /etc/hosts
+#   open http://ollama.local
+#
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: open-webui
+  namespace: ollama
+  labels:
+    app.kubernetes.io/name: open-webui
+    app.kubernetes.io/part-of: ollama-stack
+  annotations:
+    # Model responses stream for a long time; don't cut them off.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: ollama.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: open-webui
+                port:
+                  number: 8080
