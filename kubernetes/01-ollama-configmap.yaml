@@ -18,10 +18,10 @@ data:
   # Keep this list small on a laptop-sized cluster.
   # Use qwen2.5 rather than qwen: only qwen2.5 advertises the "tools"
   # capability that agent frameworks need for function calling.
-  MODELS: "qwen2.5:1.5b,qwen2.5:0.5b,nomic-embed-text"
+  MODELS: "qwen3:0.6b,qwen3:1.7b,qwen2.5:1.5b,qwen2.5:0.5b,nomic-embed-text"
   # Model pre-loaded into memory after pulling, so the first chat is instant.
   # Leave empty to skip warmup.
-  PRELOAD_MODEL: "qwen2.5:1.5b"
+  PRELOAD_MODEL: "qwen3:0.6b"
 ---
 apiVersion: v1
 kind: ConfigMap
